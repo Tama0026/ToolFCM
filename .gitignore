@@ -1,0 +1,21 @@
+# Ảnh chụp màn hình & ảnh test
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.webp
+thumbnails/
+
+# Build & PyInstaller
+build/
+dist/
+*.spec
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Cấu hình & log cục bộ
+config.json
+ocr_check.txt
