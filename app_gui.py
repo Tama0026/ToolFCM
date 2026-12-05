@@ -1118,7 +1118,12 @@ class FCAutoSubApp(ctk.CTk):
         self._save_config()
 
     def _get_config_path(self):
-        return os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+        base_dir = (
+            os.path.dirname(os.path.abspath(sys.executable))
+            if getattr(sys, "frozen", False)
+            else os.path.dirname(os.path.abspath(__file__))
+        )
+        return os.path.join(base_dir, "config.json")
 
     def _save_config(self):
         try:
