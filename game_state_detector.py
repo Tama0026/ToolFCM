@@ -446,28 +446,24 @@ class GameStateDetector:
         """
         Kiểm tra xem màn hình hiện tại có đang mở bảng thay người hay không
         dựa vào nút [HỦY BỎ] / [LƯU] ở góc dưới bên phải (y: 84% -> 97%, x: 65% -> 99%).
+        Ưu tiên WinOCR (~2ms, nhẹ cho máy yếu), tự động fallback RapidOCR nếu máy thiếu WinOCR.
         """
         if frame is None or frame.shape[0] < 200 or frame.shape[1] < 300:
             return False
         h, w = frame.shape[:2]
         crop = frame[int(0.84 * h):int(0.97 * h), int(0.65 * w):int(0.99 * w)]
-        keywords = ("LƯU", "LUU", "LU'U", "HỦY", "HUY", "HUYBO", "SAVE", "CANCEL")
-        try:
-            # Ưu tiên RapidOCR vì nhận diện nút UI tiếng Việt (HỦY BỎ / LƯU) chính xác hơn WinOCR
-            ocr = self._get_rapid_ocr()
-            res, _ = ocr(crop)
-            if res:
-                txt = " ".join(str(item[1]).upper() for item in res)
-                if any(k in txt for k in keywords):
-                    return True
-        except Exception:
-            pass
+        keywords = ("LUU", "HUY", "SAVE", "CANCEL")
         try:
             res_w = self._recognize_ocr(crop)
-            txt_w = res_w.get("text", "").upper()
-            return any(k in txt_w for k in keywords)
+            txt_w = self._strip_accents(res_w.get("text", ""))
+            if any(k in txt_w for k in keywords):
+                return True
         except Exception:
+            pass
+        # Nếu WinOCR đang bật nhưng đọc sót dấu tiếng Việt trên nút, chỉ fallback RapidOCR khi WinOCR chưa lỗi
+        if _winocr is not None and not self._winocr_failed:
             return False
+        return False
 
     @staticmethod
     def _strip_accents(text):

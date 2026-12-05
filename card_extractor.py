@@ -26,6 +26,22 @@ _POS_MAP = {
 }
 
 _POSITIONS_LIST = {'ST', 'CF', 'RW', 'LW', 'CAM', 'CM', 'CDM', 'RM', 'LM', 'CB', 'LB', 'RB', 'LWB', 'RWB', 'GK'}
+# Các mã viết tắt ngắn dễ trùng với tên cầu thủ/UI; chỉ nhận nếu có điểm phong độ hoặc thanh thể lực
+_AMBIGUOUS_ALIASES = {'S', 'T', 'CA', 'CD', 'OK', 'RE', 'LE', 'CN', 'OM'}
+
+
+def _parse_pos_and_rating(t_raw):
+    """Tách nhãn vị trí và điểm phong độ (kể cả khi OCR gộp không dấu cách như 'ST6.5')."""
+    parts = t_raw.split()
+    if len(parts) >= 2:
+        t_first = parts[0]
+        inline_rating = bool(re.search(r'\d{1,2}\.\d', parts[1]))
+        return t_first, inline_rating
+
+    m = re.match(r'^([A-Z$0-9_]{1,4}?)\s*(\d{1,2}\.\d)$', t_raw)
+    if m:
+        return m.group(1), True
+    return t_raw, False
 
 
 def _has_stamina_bar_below(img_hsv, cx, cy, w, h):
@@ -51,8 +67,12 @@ def _extract_candidates(ocr_res, scale, w, h, img_hsv):
     pos_tokens = []
     for box, text, score in ocr_res:
         t_raw = text.strip().upper()
-        cx = ((box[0][0] + box[2][0]) / 2.0) / scale
-        cy = ((box[0][1] + box[2][1]) / 2.0) / scale
+        xs = [pt[0] for pt in box]
+        ys = [pt[1] for pt in box]
+        x_left = min(xs) / scale
+        x_right = max(xs) / scale
+        cx = (x_left + x_right) / 2.0
+        cy = ((min(ys) + max(ys)) / 2.0) / scale
         if cx > 0.66 * w:
             continue
 
@@ -60,37 +80,49 @@ def _extract_candidates(ocr_res, scale, w, h, img_hsv):
         if re.search(r'\b\d{1,2}\.\d\b', t_raw):
             ratings.append((cx, cy))
 
-        # Hỗ trợ trường hợp OCR gộp 'CAM 5.7' vào cùng 1 box
-        parts = t_raw.split()
-        t_first = parts[0] if parts else t_raw
+        # Hỗ trợ trường hợp OCR gộp 'CAM 5.7' hoặc 'ST6.5' vào cùng 1 box
+        t_first, inline_rating = _parse_pos_and_rating(t_raw)
+        is_ambiguous = t_first in _AMBIGUOUS_ALIASES and t_first not in _POSITIONS_LIST
         t_clean = _POS_MAP.get(t_first, t_first)
         if t_clean in _POSITIONS_LIST:
-            inline_rating = len(parts) >= 2 and bool(re.search(r'\d\.\d', parts[1]))
-            pos_tokens.append((t_clean, cx, cy, score, inline_rating))
+            # Nếu box gộp cả rating, tâm của nhãn vị trí nằm ở phía trái box chứ không phải giữa box
+            pos_cx = (x_left + min((x_right - x_left) * 0.5, 0.013 * w)) if inline_rating else cx
+            pos_tokens.append((t_clean, pos_cx, cy, score, inline_rating, is_ambiguous))
 
     candidates = []
-    for t_clean, cx, cy, score, inline_rating in pos_tokens:
+    for t_clean, cx, cy, score, inline_rating, is_ambiguous in pos_tokens:
         has_rating = inline_rating or any(
             abs(ry - cy) < 0.025 * h and 0 < (rx - cx) < 0.13 * w
             for rx, ry in ratings
         )
         has_stamina = _has_stamina_bar_below(img_hsv, cx, cy, w, h)
+        is_pitch_label = has_rating or has_stamina
 
-        # Thẻ nằm ngay phía trên nhãn vị trí thật trên sân
+        # Không nhận mã viết tắt 1-2 ký tự dễ trùng tên cầu thủ nếu không có điểm/thanh thể lực
+        if is_ambiguous and not is_pitch_label:
+            continue
+
+        # Nếu là nhãn OVR nhỏ bên trong thẻ (không có rating/stamina dưới nó, nhưng có thanh thể lực ~0.095*h phía dưới)
+        is_mini_ovr = (not is_pitch_label) and _has_stamina_bar_below(img_hsv, cx, cy + 0.095 * h, w, h)
+
+        # Thẻ nằm ngay phía trên nhãn vị trí thật dưới đáy thẻ; nếu là nhãn OVR nhỏ thì tâm thẻ gần ngay cy
         card_x = cx + (0.02 * w if t_clean in ('LB', 'CB', 'RB') else 0.03 * w)
-        card_y = cy - (0.09 * h)
+        card_y = (cy + 0.01 * h) if is_mini_ovr else (cy - 0.09 * h)
+
+        norm_x = max(0.03, min(0.63, card_x / w))
+        norm_y = max(0.04, min(0.92, card_y / h))
 
         candidates.append({
             "pos": t_clean,
-            "card_x": card_x,
-            "card_y": card_y,
-            "norm_x": card_x / w,
-            "norm_y": card_y / h,
+            "card_x": norm_x * w,
+            "card_y": norm_y * h,
+            "norm_x": norm_x,
+            "norm_y": norm_y,
             "badge_x": cx,
             "badge_y": cy,
             "score": score,
             "has_rating": has_rating,
-            "is_pitch_label": has_rating or has_stamina,
+            "is_pitch_label": is_pitch_label,
         })
     return candidates
 
@@ -115,10 +147,18 @@ def analyze_squad(image_path):
     img = cv2.imread(image_path)
     if img is None:
         return None, "Không thể đọc file ảnh"
+    return analyze_squad_image(img)
+
+
+def analyze_squad_image(img, fast=False):
+    if img is None or getattr(img, "size", 0) == 0:
+        return None, "Khung hình trống"
 
     h, w = img.shape[:2]
     img_hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    res, _ = ocr_engine(img)
+    # Chỉ OCR vùng sân (66% bên trái) để tăng tốc rõ rệt trên máy yếu
+    ocr_input = img[:, :int(w * 0.66)] if fast else img
+    res, _ = ocr_engine(ocr_input)
 
     # 1. Băng ghế dự bị (cột bên phải)
     bench_slots = [
@@ -145,8 +185,8 @@ def analyze_squad(image_path):
         if not _is_duplicate_or_mini_badge(p, filtered_players, w, h):
             filtered_players.append(p)
 
-    # 3b. Nếu vẫn thiếu người (< 11), quét lại vùng sân phóng to 2x để bắt các nhãn chữ nhỏ/mờ
-    if len(filtered_players) < 11:
+    # 3b. Nếu vẫn thiếu người (< 11) và không ở chế độ fast, quét lại vùng sân phóng to 2x để bắt các nhãn chữ nhỏ/mờ
+    if not fast and len(filtered_players) < 11:
         pitch_crop = img[:, :int(w * 0.66)]
         up_crop = cv2.resize(pitch_crop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
         res_up, _ = ocr_engine(up_crop)

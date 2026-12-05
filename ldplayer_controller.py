@@ -571,7 +571,7 @@ class LDPlayerController:
 
         return False
 
-    def drag_and_drop(self, from_norm, to_norm, duration_ms=500):
+    def drag_and_drop(self, from_norm, to_norm, duration_ms=1500):
         """Kéo thả cầu thủ từ tọa độ chuẩn hóa này sang tọa độ khác."""
         x1 = int(from_norm[0] * self.target_w)
         y1 = int(from_norm[1] * self.target_h)

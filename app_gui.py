@@ -87,8 +87,8 @@ class FCAutoSubApp(ctk.CTk):
 
         btn_apply_res = ctk.CTkButton(
             header_frame,
-            text="🖥️ Đổi Size LD",
-            width=98,
+            text="🖥️ Đặt LD 1920x1080",
+            width=124,
             height=30,
             command=self._apply_ld_resolution,
             fg_color="#283593",
@@ -98,10 +98,10 @@ class FCAutoSubApp(ctk.CTk):
 
         self.cb_ld_res = ctk.CTkComboBox(
             header_frame,
-            values=["1920x1080", "1600x900", "1280x720", "2560x1440"],
+            values=["1920x1080"],
             width=112,
             height=30,
-            state="readonly",
+            state="disabled",
         )
         self.cb_ld_res.set("1920x1080")
         self.cb_ld_res.pack(side="right", padx=(5, 2), pady=12)
@@ -521,30 +521,16 @@ class FCAutoSubApp(ctk.CTk):
         res_info = self.controller.get_ldplayer_resolution()
         ld_w, ld_h = res_info["width"], res_info["height"]
         ld_res_str = f"{ld_w}x{ld_h}"
-        valid_16_9 = ["1920x1080", "1600x900", "1280x720", "2560x1440"]
-        is_16_9 = ld_h > 0 and abs((ld_w / ld_h) - (16 / 9)) <= 0.03 and ld_res_str in valid_16_9
 
-        tool_res_str = self.cb_ld_res.get()
+        tool_res_str = "1920x1080"
         auto_scaled_msg = None
 
-        # Nếu người dùng chỉnh ở LDPlayer khác với size 16:9 được set trên tool (hoặc không phải 16:9)
-        # -> Tool tự động scale LDPlayer về kích thước được set trên tool
-        if res_info["source"] in ("ldconsole", "adb"):
-            if self.has_saved_ld_res and ld_res_str != tool_res_str:
-                tw, th = map(int, tool_res_str.split("x"))
-                ok_scale, s_msg = self.controller.set_ldplayer_resolution(tw, th, 280, reboot=False)
-                if ok_scale:
-                    auto_scaled_msg = s_msg
-                    ld_res_str = tool_res_str
-            elif not self.has_saved_ld_res:
-                if is_16_9:
-                    tool_res_str = ld_res_str
-                else:
-                    tw, th = map(int, tool_res_str.split("x"))
-                    ok_scale, s_msg = self.controller.set_ldplayer_resolution(tw, th, 280, reboot=False)
-                    if ok_scale:
-                        auto_scaled_msg = f"LDPlayer đang ở {ld_res_str} (lệch 16:9) -> {s_msg}"
-                        ld_res_str = tool_res_str
+        # Cố định kích thước LDPlayer về 1920x1080
+        if res_info["source"] in ("ldconsole", "adb") and ld_res_str != tool_res_str:
+            ok_scale, s_msg = self.controller.set_ldplayer_resolution(1920, 1080, 280, reboot=False)
+            if ok_scale:
+                auto_scaled_msg = f"LDPlayer đang ở {ld_res_str} -> {s_msg}"
+                ld_res_str = tool_res_str
 
         def _update_ui():
             self.cb_ld_res.set(tool_res_str)
@@ -560,9 +546,8 @@ class FCAutoSubApp(ctk.CTk):
         self.after(0, _update_ui)
 
     def _apply_ld_resolution(self):
-        """Đổi độ phân giải LDPlayer theo lựa chọn 16:9 trên tool."""
-        raw_res = self.cb_ld_res.get().strip().lower()
-        w, h = map(int, raw_res.split("x"))
+        """Đặt độ phân giải LDPlayer cố định về 1920x1080."""
+        w, h = 1920, 1080
         self.has_saved_ld_res = True
         self._save_config()
 
@@ -685,9 +670,29 @@ class FCAutoSubApp(ctk.CTk):
             return
 
         self.squad_data = data
+        self._sync_rules_with_squad()
         self.log_message(f"✅ Quét thành công {len(data['pitch_players'])} vị trí trên sân và {len(data['bench_slots'])} ô dự bị!")
         self.after(0, self._render_squad_ui)
         self.after(0, self._save_config)
+
+    def _sync_rules_with_squad(self):
+        """Đồng bộ lại tọa độ các kịch bản đã lưu theo dữ liệu đội hình vừa quét."""
+        if not self.squad_data or not self.manager.rules:
+            return
+        pitch_map = {p["label"]: p for p in self.squad_data.get("pitch_players", [])}
+        bench_map = {b["id"]: b for b in self.squad_data.get("bench_slots", [])}
+        for r in self.manager.rules:
+            tp = pitch_map.get(r.get("target_pos"))
+            if tp:
+                r["target_norm"] = (tp["norm_x"], tp["norm_y"])
+            sid = str(r.get("sub_id", ""))
+            if sid.startswith("PITCH_"):
+                sp = pitch_map.get(sid.replace("PITCH_", "", 1))
+                if sp:
+                    r["sub_norm"] = (sp["norm_x"], sp["norm_y"])
+            elif sid in bench_map:
+                sb = bench_map[sid]
+                r["sub_norm"] = (sb["norm_x"], sb["norm_y"])
 
     def _render_squad_ui(self):
         if not self.squad_data:
@@ -1130,7 +1135,7 @@ class FCAutoSubApp(ctk.CTk):
             cfg = {
                 "squad_data": self.squad_data,
                 "rules": self.manager.rules,
-                "ld_resolution": self.cb_ld_res.get() if hasattr(self, "cb_ld_res") else "1920x1080",
+                "ld_resolution": "1920x1080",
             }
             with open(self._get_config_path(), "w", encoding="utf-8") as f:
                 json.dump(cfg, f, ensure_ascii=False, indent=2)
@@ -1144,10 +1149,8 @@ class FCAutoSubApp(ctk.CTk):
         try:
             with open(path, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
-            saved_res = cfg.get("ld_resolution")
-            if saved_res and saved_res in ["1920x1080", "1600x900", "1280x720", "2560x1440"]:
-                self.cb_ld_res.set(saved_res)
-                self.has_saved_ld_res = True
+            self.cb_ld_res.set("1920x1080")
+            self.has_saved_ld_res = True
             if cfg.get("rules"):
                 self.manager.rules = cfg["rules"]
                 for r in self.manager.rules:
@@ -1172,8 +1175,8 @@ class FCAutoSubApp(ctk.CTk):
             messagebox.showwarning("Thông báo", "Vui lòng quét đội hình trước khi test!")
             return
 
-        sub_info = next((b for b in self.squad_data["bench_slots"] if b["name"] == sub_name), None)
-        target_info = next((p for p in self.squad_data["pitch_players"] if p["label"] == target_label), None)
+        sub_info = self._resolve_sub_info(sub_name)
+        target_info = self._resolve_target_info(target_val)
 
         if not sub_info or not target_info:
             return
