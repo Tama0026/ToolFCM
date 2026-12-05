@@ -19,3 +19,16 @@ __pycache__/
 # Cấu hình & log cục bộ
 config.json
 ocr_check.txt
+*.log
+
+# Môi trường ảo Python
+.venv/
+venv/
+env/
+
+# Packaging / Nuitka / Pytest
+*.egg-info/
+*.build/
+*.dist/
+*.onefile-build/
+.pytest_cache/

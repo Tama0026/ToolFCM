@@ -1,11 +1,22 @@
 import cv2
 import re
 import numpy as np
-import winocr
 from PIL import Image
 
+try:
+    import winocr as _winocr
+except Exception:
+    _winocr = None
+
+
 class GameStateDetector:
-    def __init__(self):
+    def __init__(self, on_log=None):
+        self.on_log = on_log
+        self._ocr_warned = False
+        self._winocr_lang = None
+        self._winocr_failed = False
+        self._rapid_ocr = None
+        self._init_ocr()
         # Nút mũi tên uốn cong [ ↩ ] ở góc trên bên phải để mở giao diện thay người
         self.open_sub_btn_norm = (0.899, 0.099)
         # Nút LƯU ở góc dưới bên phải giao diện thay người
@@ -34,6 +45,113 @@ class GameStateDetector:
         self.last_status = "DRAW"
         self.last_raw_score = "0 - 0"
         self.is_score_initialized = False
+        self.last_valid_minute = None
+
+    def _log_once(self, msg):
+        if not self._ocr_warned:
+            self._ocr_warned = True
+            if self.on_log:
+                self.on_log(msg)
+            else:
+                print(msg)
+
+    def _init_ocr(self):
+        """Khởi tạo WinOCR với ngôn ngữ khả dụng, hoặc chuẩn bị fallback RapidOCR."""
+        if _winocr is None:
+            self._winocr_failed = True
+            return
+
+        # Dò ngôn ngữ OCR có sẵn trên Windows (tránh lỗi khi máy không cài gói 'en')
+        preferred = ["en", "en-US", "en-GB"]
+        available_tags = []
+        try:
+            from winsdk.windows.media.ocr import OcrEngine
+            available_tags = [lang.language_tag for lang in OcrEngine.available_recognizer_languages]
+        except Exception:
+            pass
+
+        if available_tags:
+            for tag in preferred:
+                if tag in available_tags:
+                    self._winocr_lang = tag
+                    break
+            if not self._winocr_lang:
+                for tag in available_tags:
+                    if tag.lower().startswith("en"):
+                        self._winocr_lang = tag
+                        break
+            if not self._winocr_lang:
+                self._winocr_lang = available_tags[0]
+        else:
+            self._winocr_lang = "en"
+
+    def _get_rapid_ocr(self):
+        if self._rapid_ocr is None:
+            from rapidocr_onnxruntime import RapidOCR
+            self._rapid_ocr = RapidOCR()
+        return self._rapid_ocr
+
+    def _recognize_ocr(self, bgr_img):
+        """
+        Nhận diện văn bản thống nhất: ưu tiên WinOCR (~2ms),
+        tự động chuyển sang RapidOCR nếu WinOCR chưa cài hoặc thiếu gói ngôn ngữ Windows.
+        """
+        if bgr_img is None or bgr_img.size == 0:
+            return {"text": "", "lines": []}
+
+        # 1. Thử WinOCR nếu khả dụng
+        if _winocr is not None and not self._winocr_failed:
+            try:
+                pil_img = Image.fromarray(cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB))
+                lang = self._winocr_lang or "en"
+                try:
+                    return _winocr.recognize_pil_sync(pil_img, lang=lang)
+                except TypeError:
+                    return _winocr.recognize_pil_sync(pil_img)
+            except Exception as e:
+                self._winocr_failed = True
+                self._log_once(
+                    f"⚠️ WinOCR không khả dụng trên máy này ({e}). Đã tự động chuyển sang RapidOCR dự phòng!"
+                )
+
+        # 2. Fallback sang RapidOCR (hoạt động offline 100%, không phụ thuộc Windows Language Pack)
+        try:
+            ocr = self._get_rapid_ocr()
+            img_in = bgr_img
+            h, w = img_in.shape[:2]
+            if h < 64:
+                scale = max(2, int(np.ceil(64 / max(1, h))))
+                img_in = cv2.resize(img_in, (w * scale, h * scale), interpolation=cv2.INTER_CUBIC)
+            else:
+                scale = 1
+
+            res, _ = ocr(img_in)
+            if not res:
+                return {"text": "", "lines": []}
+
+            words = []
+            texts = []
+            for item in res:
+                box, txt, _score = item
+                txt_str = str(txt).strip()
+                if not txt_str:
+                    continue
+                xs = [pt[0] for pt in box]
+                x_min = min(xs) / scale
+                width = (max(xs) - min(xs)) / scale
+                words.append({
+                    "text": txt_str,
+                    "bounding_rect": {"x": x_min, "width": width},
+                })
+                texts.append(txt_str)
+
+            return {
+                "text": " ".join(texts),
+                "lines": [{"words": words}],
+            }
+        except Exception as e:
+            self._log_once(f"❌ Lỗi nhận diện OCR (cả WinOCR và RapidOCR): {e}")
+            return {"text": "", "lines": []}
 
     def reset_score(self, initial_my_score=0, initial_opp_score=0, is_new_match=True):
         """Reset hoặc khởi tạo lại tỉ số khi bắt đầu trận đấu mới"""
@@ -65,13 +183,12 @@ class GameStateDetector:
 
         crop = top_img[y1:y2, x1:x2]
         cw = crop.shape[1]
-        pil_img = Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
-        
+
         left_score = None
         right_score = None
 
         try:
-            res = winocr.recognize_pil_sync(pil_img)
+            res = self._recognize_ocr(crop)
             full_text = res.get('text', '').strip()
             # Chuẩn hóa ký tự dễ bị nhầm lẫn: O/o -> 0, I/l/| -> 1
             norm_text = full_text.replace('O', '0').replace('o', '0').replace('I', '1').replace('l', '1').replace('|', '1')
@@ -266,7 +383,8 @@ class GameStateDetector:
         green_count = np.count_nonzero(mask_green)
 
         # Nếu không có màu xanh lá của ô đồng hồ FC Mobile -> Không có đồng hồ, bỏ qua ngay!
-        if green_count < 200:
+        min_green = max(60, int(0.005 * crop_time.shape[0] * crop_time.shape[1]))
+        if green_count < min_green:
             return {
                 "in_match": False, 
                 "minute": None, 
@@ -282,9 +400,8 @@ class GameStateDetector:
         minute = None
         second = None
         raw_time = None
-        pil_img = Image.fromarray(cv2.cvtColor(crop_time, cv2.COLOR_BGR2RGB))
         try:
-            res_win = winocr.recognize_pil_sync(pil_img)
+            res_win = self._recognize_ocr(crop_time)
             text_win = res_win.get('text', '').strip()
             # Chuẩn hóa OCR tránh nhầm chữ o/O thành 0, l/I/| thành 1
             clean_time = text_win.replace('o', '0').replace('O', '0').replace('l', '1').replace('I', '1').replace('|', '1')
@@ -324,6 +441,176 @@ class GameStateDetector:
             "raw_score": raw_score,
             "score_status": score_status
         }
+
+    def is_in_sub_screen(self, frame):
+        """
+        Kiểm tra xem màn hình hiện tại có đang mở bảng thay người hay không
+        dựa vào nút [HỦY BỎ] / [LƯU] ở góc dưới bên phải (y: 84% -> 97%, x: 65% -> 99%).
+        """
+        if frame is None or frame.shape[0] < 200 or frame.shape[1] < 300:
+            return False
+        h, w = frame.shape[:2]
+        crop = frame[int(0.84 * h):int(0.97 * h), int(0.65 * w):int(0.99 * w)]
+        keywords = ("LƯU", "LUU", "LU'U", "HỦY", "HUY", "HUYBO", "SAVE", "CANCEL")
+        try:
+            # Ưu tiên RapidOCR vì nhận diện nút UI tiếng Việt (HỦY BỎ / LƯU) chính xác hơn WinOCR
+            ocr = self._get_rapid_ocr()
+            res, _ = ocr(crop)
+            if res:
+                txt = " ".join(str(item[1]).upper() for item in res)
+                if any(k in txt for k in keywords):
+                    return True
+        except Exception:
+            pass
+        try:
+            res_w = self._recognize_ocr(crop)
+            txt_w = res_w.get("text", "").upper()
+            return any(k in txt_w for k in keywords)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _strip_accents(text):
+        """Chuyển tiếng Việt có dấu sang không dấu viết hoa để so khớp OCR ổn định."""
+        import unicodedata
+        nfkd = unicodedata.normalize("NFKD", text)
+        no_marks = "".join(c for c in nfkd if not unicodedata.combining(c))
+        return no_marks.replace("Đ", "D").replace("đ", "d").upper()
+
+    def detect_recovery_screen(self, frame):
+        """
+        Nhận diện màn hình hiện tại trong quy trình khôi phục tìm trận FC Mobile VN:
+        Trả về (state, tap_norm_xy, description):
+        - IN_MATCH: đã vào trận
+        - AUTO_MATCH_DIALOG: hộp thoại 'CÀI ĐẶT TỰ ĐỘNG GHÉP TRẬN' -> bấm 'LƯU VÀ BẮT ĐẦU'
+        - MANAGER_MODE_LOBBY: sảnh 'ĐẤU GIẢ LẬP' -> bấm 'TỰ ĐỘNG'
+        - RANKED_TAB: tab 'ĐẤU XẾP HẠNG' -> bấm 'ĐẤU GIẢ LẬP'
+        - PLAY_MENU: màn hình 'CHƠI' -> bấm 'ĐẤU XẾP HẠNG'
+        - POPUP_BUTTON: thông báo / nhận vật phẩm / gói vật phẩm -> bấm nút xác nhận/skip
+        - MAIN_LOBBY: sảnh chính -> bấm 'CHƠI'
+        - HOME_LAUNCHER: màn hình chính LDPlayer -> bấm icon 'FC Mobile VN'
+        - LOADING / UNKNOWN: đang tải hoặc màn hình chuyển tiếp
+        """
+        if frame is None or frame.size == 0:
+            return "UNKNOWN", None, "Khung hình trống"
+
+        # 0. Kiểm tra xem đã vào trận đấu chưa
+        h, w = frame.shape[:2]
+        top_bar = frame[:int(0.20 * h), :]
+        top_state = self.analyze_top_bar(top_bar)
+        if top_state.get("in_match"):
+            return "IN_MATCH", None, "Đã vào trận đấu"
+
+        # Kiểm tra màn hình đen / đang tải
+        if float(np.mean(frame)) < 10.0:
+            return "LOADING", None, "Đang tải game..."
+
+        # OCR toàn màn hình (thu nhỏ về tối đa 1280px chiều rộng để chạy cực nhanh)
+        img_in = frame
+        scale = 1.0
+        if w > 1280:
+            scale = 1280.0 / w
+            img_in = cv2.resize(frame, (1280, int(h * scale)), interpolation=cv2.INTER_AREA)
+
+        try:
+            ocr = self._get_rapid_ocr()
+            res, _ = ocr(img_in)
+        except Exception:
+            res = None
+
+        if not res:
+            return "UNKNOWN", None, "Không có chữ trên màn hình"
+
+        tokens = []
+        for box, txt, _score in res:
+            clean = self._strip_accents(str(txt).strip())
+            compact = re.sub(r"[^A-Z0-9]", "", clean)
+            if not compact:
+                continue
+            cx = ((box[0][0] + box[2][0]) / 2.0) / (w * scale)
+            cy = ((box[0][1] + box[2][1]) / 2.0) / (h * scale)
+            tokens.append({"text": clean, "compact": compact, "cx": cx, "cy": cy})
+
+        full_compact = " ".join(t["compact"] for t in tokens)
+
+        def _find_token(patterns, min_x=0.0, max_x=1.0, min_y=0.0, max_y=1.0):
+            for t in tokens:
+                if not (min_x <= t["cx"] <= max_x and min_y <= t["cy"] <= max_y):
+                    continue
+                for pat in patterns:
+                    if re.search(pat, t["compact"]):
+                        return (t["cx"], t["cy"])
+            return None
+
+        # 1. Hộp thoại CÀI ĐẶT TỰ ĐỘNG GHÉP TRẬN -> bấm LƯU VÀ BẮT ĐẦU
+        if "CAIDATTUDONG" in full_compact or "LUUVABATDAU" in full_compact or "XOATATCA" in full_compact:
+            pt = _find_token([r"LUUVABATDAU", r"BATDAU"], min_x=0.45, min_y=0.80)
+            return "AUTO_MATCH_DIALOG", pt or (0.64, 0.92), "Bấm [LƯU VÀ BẮT ĐẦU]"
+
+        # 2. Thông báo / Gói vật phẩm / Popup xác nhận (ưu tiên kiểm tra trước sảnh chính vì popup đè lên sảnh)
+        # 2a. Góc dưới bên phải: MỞ TẤT CẢ / MỞ / BỎ QUA / TIẾP TỤC / XÁC NHẬN / SKIP (màn hình mở thẻ/gói vật phẩm)
+        pt_br = _find_token(
+            [r"MOTATCA", r"^MO$", r"BOQUA", r"^SKIP$", r"TIEPTUC", r"XACNHAN"],
+            min_x=0.60, min_y=0.80
+        )
+        if pt_br:
+            return "POPUP_BUTTON", pt_br, "Bấm nút Mở / Tiếp tục / Skip ở góc dưới phải"
+        if any(k in full_compact for k in ("GOIVATPHAM", "CHAMDETIEPTUC", "CHAMDEDONG")):
+            return "POPUP_BUTTON", (0.84, 0.94), "Bấm góc dưới phải để mở/bỏ qua gói vật phẩm"
+
+        # 2b. Nút giữa màn hình: NHẬN / XÁC NHẬN / ĐỒNG Ý / CONFIRM / OK (trên popup)
+        if any(k in full_compact for k in ("VATPHAMCHUANHAN", "NHANVATPHAM", "THONGBAO", "MATKETNOI", "THULAI")):
+            pt_mid = _find_token(
+                [r"^NHAN$", r"XACNHAN", r"DONGY", r"THULAI", r"CONFIRM", r"^OK$"],
+                min_x=0.20, max_x=0.80, min_y=0.45, max_y=0.85
+            )
+            return "POPUP_BUTTON", pt_mid or (0.48, 0.65), "Bấm nút xác nhận thông báo giữa màn hình"
+
+        pt_confirm_mid = _find_token(
+            [r"^NHAN$", r"^XACNHAN$", r"^DONGY$", r"^CONFIRM$", r"^OK$", r"^DONG$"],
+            min_x=0.25, max_x=0.75, min_y=0.50, max_y=0.82
+        )
+        if pt_confirm_mid:
+            return "POPUP_BUTTON", pt_confirm_mid, "Bấm nút xác nhận thông báo"
+
+        # 2c. Banner sự kiện / Welcome Back / Quảng cáo có nút X ở góc trên bên phải (tránh bấm nhầm GO NOW / XEM NGAY)
+        if any(k in full_compact for k in ("WELCOMEBACK", "GONOW", "XEMNGAY", "DINGAY", "MUANGAY", "SUKIENMOI")):
+            pt_x = _find_token([r"^[X×]$"], min_x=0.88, max_x=0.99, min_y=0.02, max_y=0.18)
+            return "POPUP_CLOSE_X", pt_x or (0.96, 0.08), "Bấm dấu [X] góc trên phải để đóng banner sự kiện"
+
+        # 3. Giao diện trước khi tìm trận ĐẤU GIẢ LẬP -> bấm TỰ ĐỘNG
+        if "DAUGIALAP" in full_compact and ("TUDONG" in full_compact or "CHIENTHUAT" in full_compact or "DOICUATOI" in full_compact):
+            pt = _find_token([r"TUDONG"], min_x=0.50, max_x=0.78, min_y=0.85)
+            return "MANAGER_MODE_LOBBY", pt or (0.65, 0.94), "Bấm [TỰ ĐỘNG] trong Đấu Giả Lập"
+
+        # 4. Tab ĐẤU XẾP HẠNG -> bấm ĐẤU GIẢ LẬP
+        if "DAUGIALAP" in full_compact and ("TANCONGNHANH" in full_compact or "DAUDINHCAO" in full_compact or "TRANDAUNHANH" in full_compact):
+            pt = _find_token([r"DAUGIALAP"], min_x=0.45, max_x=0.75, min_y=0.15, max_y=0.80)
+            return "RANKED_TAB", pt or (0.60, 0.50), "Chọn [ĐẤU GIẢ LẬP]"
+
+        # 5. Màn hình CHƠI (tab ĐỀ XUẤT) -> bấm ĐẤU XẾP HẠNG ở thanh dưới
+        if "DAUXEPHANG" in full_compact or ("SUKIENNOIBAT" in full_compact and "DAUVOINGUOICHOI" in full_compact):
+            pt = _find_token([r"DAUXEPHANG"], min_y=0.85)
+            return "PLAY_MENU", pt or (0.31, 0.94), "Chọn tab [ĐẤU XẾP HẠNG]"
+
+        # 6. Sảnh chính -> bấm CHƠI
+        if any(k in full_compact for k in ("NHIEMVU", "HUYHIEUDOI", "CAULACBO", "CUAHANG", "HOATDONG", "CHOINGAY")):
+            pt = _find_token([r"^CHOI$"], min_x=0.68, min_y=0.58, max_y=0.86)
+            return "MAIN_LOBBY", pt or (0.83, 0.72), "Bấm [CHƠI] ở sảnh chính"
+
+        # 7. Màn hình chính LDPlayer Launcher -> mở FC Mobile VN
+        if "FCMOBILE" in full_compact and ("CUAHANGLD" in full_compact or "SYSTEMAPPS" in full_compact or "SEARCHGAMES" in full_compact):
+            pt = _find_token([r"FCMOBILE"], min_y=0.15, max_y=0.65)
+            if pt:
+                return "HOME_LAUNCHER", (pt[0], max(0.15, pt[1] - 0.06)), "Mở ứng dụng FC Mobile VN"
+            return "HOME_LAUNCHER", (0.35, 0.30), "Mở ứng dụng FC Mobile VN"
+
+        # 8. Bất kỳ banner/popup nào khác che mất nút CHƠI và có dấu X / × ở góc trên phải
+        pt_x = _find_token([r"^[X×]$"], min_x=0.88, max_x=0.99, min_y=0.02, max_y=0.20)
+        if pt_x:
+            return "POPUP_CLOSE_X", pt_x, "Bấm dấu [X] góc trên phải để đóng banner"
+
+        return "UNKNOWN", None, "Đang chờ màn hình ổn định"
 
     def analyze_frame(self, image_input):
         if isinstance(image_input, str):
@@ -370,8 +657,7 @@ class GameStateDetector:
         top_bar = frame_or_bottom[:int(0.20 * h), :] if top_img is None else top_img
 
         try:
-            pil_bottom = Image.fromarray(cv2.cvtColor(bottom_area, cv2.COLOR_BGR2RGB))
-            res = winocr.recognize_pil_sync(pil_bottom)
+            res = self._recognize_ocr(bottom_area)
         except Exception:
             return None
 
@@ -404,7 +690,7 @@ class GameStateDetector:
             try:
                 tw = top_bar.shape[1]
                 top_crop = top_bar[:, int(0.07 * tw):int(0.38 * tw)]
-                res_top = winocr.recognize_pil_sync(Image.fromarray(cv2.cvtColor(top_crop, cv2.COLOR_BGR2RGB)))
+                res_top = self._recognize_ocr(top_crop)
                 top_txt = res_top.get('text', '').replace('O', '0').replace('o', '0').replace('I', '1').replace('l', '1').replace('|', '1')
                 m_top = re.search(r'\b(\d{1,2})\s*([7vV_\->:T~])\s*(\d{1,2})\b', top_txt)
                 if m_top:

@@ -7,8 +7,8 @@ from game_state_detector import GameStateDetector
 class MatchManager:
     def __init__(self, controller, on_log=None, on_minute_update=None, on_state_update=None, on_stats_update=None):
         self.controller = controller
-        self.detector = GameStateDetector()
         self.on_log = on_log or (lambda msg: print(msg))
+        self.detector = GameStateDetector(on_log=self.on_log)
         self.on_minute_update = on_minute_update or (lambda m: None)
         self.on_state_update = on_state_update or (lambda s: None)
         self.on_stats_update = on_stats_update or (lambda w, d, l, t, wr: None)
@@ -47,12 +47,19 @@ class MatchManager:
         self.tactic_when_winning = "PHÒNG NGỰ"
         self.minute_trigger_tactics_winning = 70  # Hoặc 0 nếu muốn bảo vệ ngay khi dẫn bàn
 
+        # Tự động khôi phục khi kẹt tìm trận quá 5 phút không thấy bảng tỉ số
+        self.auto_recover_stuck = True
+        self.match_wait_timeout_sec = 300
+        self.fc_package_name = None
+        self._is_testing_recovery = False
+
         self.worker_thread = None
 
     def add_rule(self, minute, sub_info, target_info):
         """Thêm một quy tắc thay người"""
+        next_id = max((r.get("id", 0) for r in self.rules), default=0) + 1
         rule = {
-            "id": len(self.rules) + 1,
+            "id": next_id,
             "minute": int(minute),
             "sub_id": sub_info.get("id", "SUB_1"),
             "sub_name": sub_info.get("name", "Dự bị"),
@@ -94,24 +101,37 @@ class MatchManager:
 
     def _live_monitor_loop(self):
         consecutive_not_in_match = 0
+        consecutive_capture_failures = 0
+        last_capture_warn_time = 0
+        waiting_since = time.time()
 
         while self.is_monitoring:
             # 1. Chụp thanh trạng thái trực tiếp từ RAM qua socket ADB (siêu nhanh ~40ms)
             # Từ phút 80 trở đi (cuối trận), chụp toàn bộ màn hình để bắt banner HẾT GIỜ ở phần dưới
             frame = None
+            top_rows = max(120, int(0.19 * getattr(self.controller, "target_h", 1080)))
             if self.is_in_match and self.current_minute >= 80:
                 frame = self.controller.capture_frame()
                 if frame is not None:
                     h = frame.shape[0]
                     top_bar = frame[:int(0.20 * h), :]
                 else:
-                    top_bar = self.controller.capture_top_bar(rows=200)
+                    top_bar = self.controller.capture_top_bar(rows=top_rows)
             else:
-                top_bar = self.controller.capture_top_bar(rows=200)
+                top_bar = self.controller.capture_top_bar(rows=top_rows)
             
             if top_bar is None:
+                consecutive_capture_failures += 1
+                now = time.time()
+                if consecutive_capture_failures % 6 == 1 and not self.controller.is_connected:
+                    self.controller.connect()
+                if consecutive_capture_failures >= 4 and (now - last_capture_warn_time >= 30):
+                    last_capture_warn_time = now
+                    self.on_log("⚠️ Chưa chụp được màn hình từ LDPlayer. Hãy kiểm tra cửa sổ LDPlayer hoặc kết nối ADB!")
                 time.sleep(1.5)
                 continue
+
+            consecutive_capture_failures = 0
 
             # Kiểm tra banner HẾT GIỜ ở dưới màn hình khi trận đấu đang ở những phút cuối (>= 80)
             if self.is_in_match and self.current_minute >= 80 and frame is not None:
@@ -130,6 +150,9 @@ class MatchManager:
 
             if state["in_match"]:
                 consecutive_not_in_match = 0
+                waiting_since = None
+                if not self.fc_package_name:
+                    self.fc_package_name = self.controller.get_foreground_package()
                 minute = state["minute"]
                 second = state["second"]
                 raw_time = state["raw_time"]
@@ -246,8 +269,20 @@ class MatchManager:
                         # Dưới phút 80 mà mất bảng thời gian: CHẮC CHẮN LÀ XEM LẠI BÀN THẮNG / PHA BÓNG / VAR
                         # TUYỆT ĐỐI KHÔNG KẾT THÚC TRẬN, KHÔNG RESET TỈ SỐ!
                         self.on_state_update("REPLAY")
+                        # Kiểm tra xem có bị kẹt lại màn hình thay người (còn nút LƯU) sau pha xem lại không
+                        if frame is None:
+                            frame = self.controller.capture_frame()
+                        if frame is not None and self.detector.is_in_sub_screen(frame):
+                            self.on_log("🔄 Phát hiện màn hình thay người vẫn đang mở sau pha xem lại ➔ Tự động bấm [LƯU]!")
+                            self.controller.tap(self.save_btn_norm[0], self.save_btn_norm[1])
+                            time.sleep(1.0)
                 else:
                     self.on_state_update("WAITING")
+                    if waiting_since is None:
+                        waiting_since = time.time()
+                    elif self.auto_recover_stuck and (time.time() - waiting_since >= self.match_wait_timeout_sec):
+                        self._recover_stuck_matchmaking()
+                        waiting_since = time.time()
 
                 # Khi đang chờ ngoài sảnh: quét thảnh thơi mỗi 1.8 giây (0% CPU)
                 time.sleep(0.8)
@@ -315,34 +350,145 @@ class MatchManager:
             self.on_stats_update(0, 0, 0, 0, 0.0)
         self.on_log("🔄 Đã đặt lại bảng thống kê phiên (0 Thắng - 0 Hòa - 0 Thua).")
 
+    def _recover_stuck_matchmaking(self):
+        """Khởi động lại FC Mobile và tự động điều hướng lại vào Đấu Giả Lập khi kẹt tìm trận > 5 phút."""
+        self.on_log("⚠️ Đã quá 5 phút chưa phát hiện bảng tỉ số (có thể bị lỗi tìm trận). Đang tắt và mở lại FC Mobile...")
+        self.on_state_update("RECOVERING")
+
+        if not self.fc_package_name:
+            self.fc_package_name = self.controller.find_fc_mobile_package()
+
+        ok, msg = self.controller.restart_app(self.fc_package_name)
+        self.on_log(f"{'🔄' if ok else '⚠️'} {msg}")
+        time.sleep(6.0)
+
+        deadline = time.time() + 120.0
+        unknown_streak = 0
+        skip_toggle = 0
+
+        while (self.is_monitoring or self._is_testing_recovery) and time.time() < deadline:
+            frame = self.controller.capture_frame()
+            if frame is None:
+                time.sleep(2.0)
+                continue
+
+            screen_state, pt, desc = self.detector.detect_recovery_screen(frame)
+
+            if screen_state == "IN_MATCH":
+                self.on_log("✅ Đã phát hiện vào trận đấu trong quá trình khôi phục!")
+                return
+
+            if screen_state == "AUTO_MATCH_DIALOG" and pt:
+                self.on_log(f"🔄 [Khôi phục] {desc}...")
+                self.controller.tap(pt[0], pt[1])
+                time.sleep(2.0)
+                self.on_log("✅ Đã khôi phục xong tiến trình Đấu Giả Lập! Tiếp tục chờ bảng tỉ số...")
+                return
+
+            if screen_state in ("MANAGER_MODE_LOBBY", "RANKED_TAB", "PLAY_MENU", "MAIN_LOBBY", "POPUP_BUTTON", "POPUP_CLOSE_X", "HOME_LAUNCHER") and pt:
+                unknown_streak = 0
+                self.on_log(f"🔄 [Khôi phục] {desc}...")
+                self.controller.tap(pt[0], pt[1])
+                time.sleep(2.2)
+                continue
+
+            if screen_state == "LOADING":
+                unknown_streak = 0
+                time.sleep(2.5)
+                continue
+
+            # UNKNOWN: chờ chuyển cảnh ngắn, nếu vẫn bị che (banner không đọc được chữ) -> bấm X góc trên phải / skip
+            unknown_streak += 1
+            if unknown_streak >= 2:
+                unknown_streak = 0
+                mode = skip_toggle % 3
+                if mode == 0:
+                    self.on_log("🔄 [Khôi phục] Thử bấm dấu [X] góc trên phải để đóng banner...")
+                    self.controller.tap(0.96, 0.08)
+                elif mode == 1:
+                    self.on_log("🔄 [Khôi phục] Thử bấm góc dưới phải để bỏ qua thông báo...")
+                    self.controller.tap(0.84, 0.94)
+                else:
+                    self.on_log("🔄 [Khôi phục] Thử bấm giữa màn hình để đóng thông báo...")
+                    self.controller.tap(0.50, 0.65)
+                skip_toggle += 1
+            time.sleep(2.0)
+
+        self.on_log("⚠️ Hết thời gian chờ khôi phục (2 phút), quay lại chế độ theo dõi bình thường.")
+
+    def _wait_for_sub_screen(self, timeout=15.0):
+        """Chờ cho đến khi bảng thay người (có nút LƯU / HỦY BỎ) xuất hiện trên màn hình."""
+        deadline = time.time() + timeout
+        while (self.is_monitoring or self._is_testing_recovery) and time.time() < deadline:
+            frame = self.controller.capture_frame()
+            if frame is not None and self.detector.is_in_sub_screen(frame):
+                return True
+            time.sleep(0.7)
+        return False
+
     def _perform_substitutions(self, rules_to_exec):
-        """Thao tác chuẩn xác theo quy trình của bạn:
-        1. Bấm nút mũi tên uốn cong ở góc trên bên phải (Ảnh 2)
-        2. Kéo thả thẻ dự bị vào cầu thủ chính thức
-        3. Bấm nút LƯU ở góc dưới bên phải (Ảnh 3)
+        """Thao tác chuẩn xác (có chống kẹt khi dính xem lại / replay):
+        1. Bấm nút mũi tên uốn cong ở góc trên bên phải (Ảnh 2) và xác nhận đã mở bảng đội hình
+        2. Kéo thả từng cầu thủ (tự chờ nếu bị replay ngắt giữa chừng)
+        3. Bấm nút LƯU ở góc dưới bên phải và xác nhận bảng đã đóng (retry nếu bị replay chặn)
         """
         # 1. Bấm nút mũi tên uốn cong ở góc trên bên phải
         self.on_log("1️⃣ Bấm nút [ ↩ ] góc trên bên phải để mở bảng đội hình thay người...")
         self.controller.tap(self.open_sub_btn_norm[0], self.open_sub_btn_norm[1])
-        time.sleep(2.0) # Đợi hoạt ảnh mở bảng đội hình ổn định hơn
+        time.sleep(1.0)
+
+        if not self._wait_for_sub_screen(timeout=4.0):
+            # Thử bấm mở lại 1 lần nữa đề phòng lần đầu bị lỡ nhịp hoặc vừa hết pha xem lại
+            self.on_log("⏳ Chưa thấy bảng thay người, đang thử bấm [ ↩ ] lại...")
+            self.controller.tap(self.open_sub_btn_norm[0], self.open_sub_btn_norm[1])
+            time.sleep(1.0)
+            if not self._wait_for_sub_screen(timeout=4.0):
+                self.on_log("⚠️ Không mở được bảng thay người (có thể nút bị che hoặc lệch độ phân giải). Sẽ thử lại ở nhịp sau!")
+                return
 
         # 2. Kéo thả từng cầu thủ
         for r in rules_to_exec:
+            if not self.is_monitoring:
+                return
+            frame = self.controller.capture_frame()
+            if frame is not None and not self.detector.is_in_sub_screen(frame):
+                self.on_log("🎬 Bị ngắt bởi pha xem lại khi đang thay người! Đang chờ quay lại bảng đội hình...")
+                self._wait_for_sub_screen(timeout=18.0)
+
             self.on_log(f"2️⃣ Đang kéo [{r['sub_name']}] vào thay cho [{r['target_pos']}: {r['target_name']}]...")
             self.controller.drag_and_drop(
                 from_norm=r["sub_norm"],
                 to_norm=r["target_norm"],
-                duration_ms=1500
+                duration_ms=500
             )
-            time.sleep(1.0)
+            time.sleep(0.25)
             r["executed"] = True
             self.on_log(f"   ✅ Đã kéo {r['sub_name']} vào vị trí thành công!")
 
-        # 3. Bấm nút LƯU
-        time.sleep(0.5)
-        self.on_log("3️⃣ Bấm nút [LƯU] ở góc dưới bên phải để xác nhận...")
-        self.controller.tap(self.save_btn_norm[0], self.save_btn_norm[1])
-        time.sleep(1.0)
+        # 3. Bấm nút LƯU và xác nhận đã thoát bảng thay người (chống kẹt sau replay)
+        time.sleep(0.2)
+        for attempt in range(1, 5):
+            if not self.is_monitoring:
+                return
+            frame = self.controller.capture_frame()
+            if frame is not None and not self.detector.is_in_sub_screen(frame):
+                if attempt == 1:
+                    # Có thể vừa kéo xong thì dính replay -> chờ quay lại màn hình thay người rồi mới LƯU
+                    self.on_log("⏳ Đang chờ quay lại màn hình thay người để bấm [LƯU]...")
+                    if not self._wait_for_sub_screen(timeout=18.0):
+                        break
+                else:
+                    # Lần 2+ mà không còn ở màn hình thay người -> đã LƯU thành công!
+                    break
+
+            self.on_log(f"3️⃣ Bấm nút [LƯU] ở góc dưới bên phải để xác nhận (lần {attempt})...")
+            self.controller.tap(self.save_btn_norm[0], self.save_btn_norm[1])
+            time.sleep(0.7)
+
+            check_frame = self.controller.capture_frame()
+            if check_frame is not None and not self.detector.is_in_sub_screen(check_frame):
+                break
+
         self.on_log("✨ Hoàn tất lượt thay người! Tiếp tục theo dõi trận đấu...")
 
     def apply_tactic(self, tactic_name):
@@ -377,6 +523,30 @@ class MatchManager:
         self.on_log(f"✨ ĐÃ ÁP DỤNG THÀNH CÔNG CHIẾN THUẬT [{tactic_name}]!")
         return True
 
+    def execute_recovery_test(self):
+        """Chạy test quy trình khôi phục tìm trận trên LDPlayer ngay lập tức."""
+        if self._is_testing_recovery:
+            self.on_log("⏳ Đang chạy test khôi phục, vui lòng chờ...")
+            return
+
+        def _test():
+            self._is_testing_recovery = True
+            try:
+                if not self.controller.is_connected:
+                    ok, msg = self.controller.connect()
+                    self.on_log(f"{'✅' if ok else '❌'} {msg}")
+                    if not ok:
+                        return
+                self.on_log("🧪 [TEST KHÔI PHỤC] Bắt đầu test tắt & mở lại FC Mobile để vào Đấu Giả Lập...")
+                self._recover_stuck_matchmaking()
+                if not self.is_monitoring:
+                    self.on_state_update("STOPPED")
+                self.on_log("✅ [TEST KHÔI PHỤC XONG] Hoàn tất kiểm tra!")
+            finally:
+                self._is_testing_recovery = False
+
+        threading.Thread(target=_test, daemon=True).start()
+
     def execute_tactics_test(self, tactic_name="TẤN CÔNG"):
         """Chạy test thao tác đổi chiến thuật trên LDPlayer"""
         def _test():
@@ -390,8 +560,8 @@ class MatchManager:
         def _test():
             self.on_log(f"🧪 [TEST NGAY] Bắt đầu test kéo thả: {sub_name} ➔ {target_name}...")
             self.on_log("  - Kéo từ dự bị vào vị trí sân...")
-            self.controller.drag_and_drop(sub_norm, target_norm, duration_ms=1500)
-            time.sleep(0.8)
+            self.controller.drag_and_drop(sub_norm, target_norm, duration_ms=500)
+            time.sleep(0.3)
             self.on_log("  - Bấm nút LƯU...")
             self.controller.tap(self.save_btn_norm[0], self.save_btn_norm[1])
             self.on_log("✅ [TEST XONG] Đã hoàn thành thao tác test thay người!")
